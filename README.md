@@ -61,15 +61,13 @@ Found 4 issue(s) (4 error(s), 0 warning(s)) across 3 file(s) in 6.4 ms.
 | `CL107` | `error` | Target/label columns directly included inside `FEATURE_COLUMNS` / `feature_cols` lists |
 | `CL108` | `error` | **Cross-language embedded SQL:** extracts SQL strings from `execute()`, `sql()`, `read_sql()`, and `query()` and runs `CL001-CL006` |
 
-## Benchmark (40 Curated SQL + Python Cases)
+## Validation Test Suite (40 Curated SQL + Python Cases)
 
-Evaluated across 24 realistic leakage patterns (SQL windows, dbt models, CTE target aliases, reversed `ORDER BY DESC`, pandas future shifts, pre-split scaling, embedded SQL) and 16 clean causal baselines (`benchmarks/run_benchmark.py`):
+Validated across 24 realistic leakage patterns (SQL windows, dbt models, CTE target aliases, reversed `ORDER BY DESC`, pandas future shifts, pre-split scaling, embedded SQL) and 16 clean causal baselines (`benchmarks/run_benchmark.py`):
 
 | Metric | Result |
 | :--- | :---: |
-| Precision | **100.0%** (`TP=24`, `FP=0`) |
-| Recall | **100.0%** (`FN=0`, `TN=16`) |
-| F1 Score | **100.0%** |
+| Test Suite Pass Rate | **40 / 40 passing** (24 leaky caught, 0 false positives on 16 clean baselines) |
 | Scan Speed | **~1.8 ms / file (~550 files/sec)** |
 
 ![Benchmark Results](docs/assets/benchmark_results.png)
