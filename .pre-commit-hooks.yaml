@@ -1,0 +1,7 @@
+- id: chronolint
+  name: chronolint (temporal data leakage check)
+  description: Static analyzer detecting temporal and target data leakage in SQL and Python ML pipelines.
+  entry: chronolint check
+  language: python
+  types_or: [python, sql]
+  require_serial: false
