@@ -1,5 +1,6 @@
 # chronolint
 
+[![PyPI](https://img.shields.io/pypi/v/chronolint.svg)](https://pypi.org/project/chronolint/)
 [![CI](https://github.com/DanyalFayazi/chronolint/actions/workflows/ci.yml/badge.svg)](https://github.com/DanyalFayazi/chronolint/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
