@@ -139,4 +139,18 @@ RULES: dict[str, RuleSpec] = {
         default_severity=Severity.ERROR,
         description="Cross-language check: runs SQL AST rules on queries embedded in duckdb.sql(), execute(), pd.read_sql(), or spark.sql().",
     ),
+    "CL109": RuleSpec(
+        rule_id="CL109",
+        title="PySpark future lookahead function (lead or negative lag)",
+        language="python",
+        default_severity=Severity.ERROR,
+        description="Detects pyspark.sql.functions lead() or lag() with a negative offset, which reads future rows.",
+    ),
+    "CL110": RuleSpec(
+        rule_id="CL110",
+        title="PySpark Window frame leaks future rows or reverses causal order",
+        language="python",
+        default_severity=Severity.ERROR,
+        description="Detects PySpark Window specs with positive rowsBetween/rangeBetween end bounds, unboundedFollowing, or descending time orderBy.",
+    ),
 }

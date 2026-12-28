@@ -7,7 +7,7 @@ import re
 
 from chronolint.config import ChronolintConfig, is_suppressed, parse_inline_ignores
 from chronolint.models import Diagnostic, Severity
-from chronolint.sql_analyzer import analyze_sql
+from chronolint.sql_analyzer import _looks_like_time_column, analyze_sql
 
 PREPROCESSOR_CLASSES = frozenset(
     {
@@ -75,6 +75,156 @@ def _is_negative_number(node: ast.AST) -> bool:
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
         return node.value < 0
     return False
+
+
+def _is_positive_number(node: ast.AST) -> bool:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+        if isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, (int, float)):
+            return node.operand.value > 0
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value > 0
+    return False
+
+
+def _collect_pyspark_context(
+    tree: ast.AST,
+) -> tuple[set[str], dict[str, str], set[str], bool]:
+    """Collect PySpark sql.functions aliases, direct imports, Window aliases, and wildcard flag."""
+    func_aliases: set[str] = set()
+    direct_funcs: dict[str, str] = {}
+    window_aliases: set[str] = set()
+    wildcard_funcs = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pyspark.sql.functions":
+                    func_aliases.add(alias.asname or "functions")
+                elif alias.name == "pyspark.sql.window":
+                    window_aliases.add(alias.asname or "window")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module
+            if mod == "pyspark.sql":
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name == "functions":
+                        func_aliases.add(local)
+                    elif alias.name == "Window":
+                        window_aliases.add(local)
+            elif mod == "pyspark.sql.functions":
+                for alias in node.names:
+                    if alias.name == "*":
+                        wildcard_funcs = True
+                    else:
+                        direct_funcs[alias.asname or alias.name] = alias.name
+            elif mod == "pyspark.sql.window":
+                for alias in node.names:
+                    if alias.name in {"Window", "*"}:
+                        window_aliases.add(alias.asname or "Window")
+
+    return func_aliases, direct_funcs, window_aliases, wildcard_funcs
+
+
+def _resolve_pyspark_func(
+    node: ast.Call,
+    func_aliases: set[str],
+    direct_funcs: dict[str, str],
+    wildcard_funcs: bool,
+) -> str | None:
+    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+        if node.func.value.id in func_aliases:
+            return node.func.attr
+    elif isinstance(node.func, ast.Name):
+        if node.func.id in direct_funcs:
+            return direct_funcs[node.func.id]
+        if wildcard_funcs:
+            return node.func.id
+    return None
+
+
+def _is_target_withcolumn(
+    parent_map: dict[ast.AST, ast.AST],
+    node: ast.AST,
+    target_columns: set[str],
+) -> bool:
+    """Return True if node is inside `.withColumn('<target>', <expr>)` constructing a label column."""
+    prev: ast.AST = node
+    curr = parent_map.get(node)
+    while curr is not None:
+        if isinstance(curr, ast.Call) and _get_call_name(curr) == "withColumn":
+            # Ignore when `node` came from the upstream DataFrame receiver (`df.select(...).withColumn(...)`).
+            if prev is curr.func:
+                return False
+            col_arg = (
+                curr.args[0]
+                if curr.args
+                else next((kw.value for kw in curr.keywords if kw.arg == "colName"), None)
+            )
+            col_name = _extract_string_constant(col_arg) if col_arg is not None else None
+            if col_name:
+                low = col_name.lower()
+                return low in target_columns or "target" in low or "label" in low
+            return False
+        if isinstance(curr, (ast.stmt, ast.FunctionDef, ast.AsyncFunctionDef)):
+            break
+        prev = curr
+        curr = parent_map.get(curr)
+    return False
+
+
+def _is_future_window_bound(node: ast.AST) -> bool:
+    if _is_positive_number(node):
+        return True
+    if isinstance(node, ast.Attribute) and node.attr in {"unboundedFollowing", "maxsize"}:
+        return True
+    return False
+
+
+def _is_pyspark_window_chain(node: ast.Call, window_aliases: set[str]) -> bool:
+    """Return True if a call chain originates from PySpark `Window` (e.g. `Window.partitionBy(...).orderBy(...)`)."""
+    valid_roots = window_aliases or {"Window"}
+    curr: ast.AST = node.func
+    while isinstance(curr, ast.Attribute):
+        val = curr.value
+        if isinstance(val, ast.Name) and val.id in valid_roots:
+            return True
+        if isinstance(val, ast.Call):
+            curr = val.func
+        elif isinstance(val, ast.Attribute):
+            curr = val
+        else:
+            break
+    return False
+
+
+def _extract_descending_time_col(
+    arg: ast.AST,
+    func_aliases: set[str],
+    direct_funcs: dict[str, str],
+    wildcard_funcs: bool,
+) -> str | None:
+    """Detect `F.desc('ts')`, `desc('ts')`, or `F.col('ts').desc()` on a time-like column."""
+    if not isinstance(arg, ast.Call):
+        return None
+    pyspark_fn = _resolve_pyspark_func(arg, func_aliases, direct_funcs, wildcard_funcs)
+    if pyspark_fn in {"desc", "desc_nulls_first", "desc_nulls_last"} and arg.args:
+        col_name = _extract_string_constant(arg.args[0])
+        if col_name and _looks_like_time_column(col_name):
+            return col_name
+    if isinstance(arg.func, ast.Attribute) and arg.func.attr in {
+        "desc",
+        "desc_nulls_first",
+        "desc_nulls_last",
+    }:
+        recv = arg.func.value
+        col_name: str | None = None
+        if isinstance(recv, ast.Call) and recv.args:
+            col_name = _extract_string_constant(recv.args[0])
+        elif isinstance(recv, ast.Subscript):
+            col_name = _extract_string_constant(recv.slice)
+        if col_name and _looks_like_time_column(col_name):
+            return col_name
+    return None
 
 
 def _is_true_constant(node: ast.AST) -> bool:
@@ -159,6 +309,9 @@ def analyze_python(
 
     low_source = source_text.lower()
     is_temporal_module = any(hint in low_source for hint in TIME_CONTEXT_HINTS)
+    pyspark_func_aliases, pyspark_direct_funcs, pyspark_window_aliases, pyspark_wildcard = (
+        _collect_pyspark_context(tree)
+    )
 
     diagnostics: list[Diagnostic] = []
     seen: set[tuple[str, int, str]] = set()
@@ -369,6 +522,70 @@ def analyze_python(
                         node.col_offset,
                         "`train_test_split()` without `shuffle=False` in a time-series module shuffles future timestamps into training.",
                         "Pass `shuffle=False` (on time-sorted data) or use an explicit chronological cutoff split.",
+                    )
+
+        # CL109: PySpark lead() or negative lag() lookahead
+        pyspark_fn = _resolve_pyspark_func(
+            node, pyspark_func_aliases, pyspark_direct_funcs, pyspark_wildcard
+        )
+        if pyspark_fn == "lead":
+            if not _is_target_withcolumn(parent_map, node, cfg.target_columns):
+                _emit(
+                    "CL109",
+                    Severity.ERROR,
+                    node.lineno,
+                    node.col_offset,
+                    "PySpark `lead()` reads future rows into the current feature row.",
+                    "Replace `lead()` with strictly causal `lag()` or isolate future targets outside feature tables.",
+                )
+        elif pyspark_fn == "lag":
+            offset_arg = (
+                node.args[1]
+                if len(node.args) >= 2
+                else next((kw.value for kw in node.keywords if kw.arg == "offset"), None)
+            )
+            if offset_arg is not None and _is_negative_number(offset_arg):
+                if not _is_target_withcolumn(parent_map, node, cfg.target_columns):
+                    _emit(
+                        "CL109",
+                        Severity.ERROR,
+                        node.lineno,
+                        node.col_offset,
+                        "PySpark `lag()` with a negative offset peeks into future rows.",
+                        "Use a strictly positive lag offset (e.g., `F.lag(col, 1)`).",
+                    )
+
+        # CL110: PySpark Window rowsBetween/rangeBetween future end bound or descending time orderBy
+        if call_name in {"rowsBetween", "rangeBetween"}:
+            end_arg = (
+                node.args[1]
+                if len(node.args) >= 2
+                else next((kw.value for kw in node.keywords if kw.arg == "end"), None)
+            )
+            if end_arg is not None and _is_future_window_bound(end_arg):
+                _emit(
+                    "CL110",
+                    Severity.ERROR,
+                    node.lineno,
+                    node.col_offset,
+                    f"PySpark Window `.{call_name}()` uses a future-peeking end bound.",
+                    "End the window frame at `Window.currentRow` (0) or `-1` (strictly past rows).",
+                )
+        elif call_name == "orderBy" and pyspark_window_aliases and _is_pyspark_window_chain(
+            node, pyspark_window_aliases
+        ):
+            for arg in node.args:
+                desc_time_col = _extract_descending_time_col(
+                    arg, pyspark_func_aliases, pyspark_direct_funcs, pyspark_wildcard
+                )
+                if desc_time_col:
+                    _emit(
+                        "CL110",
+                        Severity.ERROR,
+                        node.lineno,
+                        node.col_offset,
+                        f"PySpark Window `.orderBy()` sorts `{desc_time_col}` descending, reversing causal `lag()`/preceding frames into the future.",
+                        f"Sort chronologically ascending (`.orderBy('{desc_time_col}')`) with negative `rowsBetween` bounds.",
                     )
 
         # CL108: Cross-language embedded SQL check inside Python calls
