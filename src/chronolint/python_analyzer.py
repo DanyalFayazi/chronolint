@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import replace
 
 from chronolint.config import ChronolintConfig, is_suppressed, parse_inline_ignores
 from chronolint.models import Diagnostic, Severity
@@ -39,6 +40,7 @@ SPLIT_CALL_NAMES = frozenset(
         "make_walk_forward_splits",
         "TimeSeriesSplit",
         "GroupKFold",
+        "randomSplit",
     }
 )
 
@@ -54,6 +56,11 @@ TIME_CONTEXT_HINTS = (
     "resample(",
     "shift(",
     "forecast",
+    "rowsbetween",
+    "rangebetween",
+    "withwatermark",
+    "event_time",
+    "event_dt",
 )
 
 SQL_CALL_NAMES = frozenset({"execute", "sql", "read_sql", "read_sql_query", "query"})
@@ -281,6 +288,18 @@ def _is_inside_pipeline(parent_map: dict[ast.AST, ast.AST], node: ast.AST) -> bo
     return False
 
 
+def _is_spark_sql_call(node: ast.Call, has_pyspark: bool) -> bool:
+    """Return True if a `.sql(...)` call targets SparkSession / SparkSQL."""
+    if _get_call_name(node) != "sql" or not isinstance(node.func, ast.Attribute):
+        return False
+    recv = node.func.value
+    if isinstance(recv, ast.Name) and "spark" in recv.id.lower():
+        return True
+    if isinstance(recv, ast.Attribute) and "spark" in recv.attr.lower():
+        return True
+    return has_pyspark
+
+
 def _extract_string_constant(node: ast.AST) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
@@ -311,6 +330,13 @@ def analyze_python(
     is_temporal_module = any(hint in low_source for hint in TIME_CONTEXT_HINTS)
     pyspark_func_aliases, pyspark_direct_funcs, pyspark_window_aliases, pyspark_wildcard = (
         _collect_pyspark_context(tree)
+    )
+    has_pyspark = bool(
+        pyspark_func_aliases
+        or pyspark_direct_funcs
+        or pyspark_window_aliases
+        or pyspark_wildcard
+        or "pyspark" in low_source
     )
 
     diagnostics: list[Diagnostic] = []
@@ -523,6 +549,15 @@ def analyze_python(
                         "`train_test_split()` without `shuffle=False` in a time-series module shuffles future timestamps into training.",
                         "Pass `shuffle=False` (on time-sorted data) or use an explicit chronological cutoff split.",
                     )
+            elif call_name == "randomSplit":
+                _emit(
+                    "CL106",
+                    Severity.WARNING,
+                    node.lineno,
+                    node.col_offset,
+                    "PySpark `.randomSplit()` in a time-series module shuffles future timestamps into training splits.",
+                    "Split chronologically with a timestamp filter (e.g., `df.filter(F.col('ts') < cutoff)`).",
+                )
 
         # CL109: PySpark lead() or negative lag() lookahead
         pyspark_fn = _resolve_pyspark_func(
@@ -601,10 +636,11 @@ def analyze_python(
 
             if sql_str and sql_start_line not in scanned_sql_lines:
                 scanned_sql_lines.add(sql_start_line)
+                sql_cfg = replace(cfg, dialect="spark") if _is_spark_sql_call(node, has_pyspark) else cfg
                 embedded_diags = analyze_sql(
                     sql_str,
                     path=path,
-                    config=cfg,
+                    config=sql_cfg,
                     line_offset=sql_start_line - 1,
                     rule_override_prefix="CL108",
                 )
