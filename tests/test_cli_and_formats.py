@@ -14,6 +14,8 @@ def test_cli_rules_command(capsys) -> None:
     out = capsys.readouterr().out
     assert "CL001" in out
     assert "CL108" in out
+    assert "CL109" in out
+    assert "CL110" in out
 
 
 def test_cli_check_json_and_sarif_output(tmp_path: Path, capsys) -> None:

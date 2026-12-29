@@ -5,7 +5,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Static analyzer for temporal and target data leakage across SQL (`dbt`, DuckDB, PostgreSQL, Snowflake, BigQuery, Spark) and Python ML pipelines.**
+**Static analyzer for temporal and target data leakage across SQL (`dbt`, DuckDB, PostgreSQL, Snowflake, BigQuery, SparkSQL) and Python/PySpark ML pipelines.**
 
 Standard linters (`ruff`, `flake8`, `SQLFluff`) check formatting and syntax, while silent time-series data leakage passes CI and ruins models in production. `chronolint` parses both **SQL ASTs** (via `sqlglot`, including dbt Jinja templates and CTE column lineage) and **Python ASTs** (including SQL queries embedded inside `duckdb.sql()`, `con.execute()`, `pd.read_sql()`, and `spark.sql()`) in milliseconds without executing your database or training code.
 
@@ -57,9 +57,11 @@ Found 4 issue(s) (4 error(s), 0 warning(s)) across 3 file(s) in 6.4 ms.
 | `CL103` | `error` | Centered rolling windows `.rolling(..., center=True)` |
 | `CL104` | `error` | Preprocessor (`StandardScaler`, `SimpleImputer`, `TargetEncoder`, `PCA`, etc.) fitted before `train_test_split` in the same scope |
 | `CL105` | `warning` | Full-DataFrame `.fillna(df.mean())` / `.median()` computed before splitting |
-| `CL106` | `warning` | Random `KFold` / `StratifiedKFold` or shuffled `train_test_split` in modules operating on temporal features |
+| `CL106` | `warning` | Random `KFold` / `StratifiedKFold`, shuffled `train_test_split`, or PySpark `.randomSplit()` in modules operating on temporal features |
 | `CL107` | `error` | Target/label columns directly included inside `FEATURE_COLUMNS` / `feature_cols` lists |
-| `CL108` | `error` | **Cross-language embedded SQL:** extracts SQL strings from `execute()`, `sql()`, `read_sql()`, and `query()` and runs `CL001-CL006` |
+| `CL108` | `error` | **Cross-language embedded SQL:** extracts SQL strings from `execute()`, `sql()`, `read_sql()`, and `query()` (auto-selecting SparkSQL dialect for `spark.sql()`) and runs `CL001-CL006` |
+| `CL109` | `error` | **PySpark lookahead:** `pyspark.sql.functions.lead()` or negative-offset `lag()` outside explicit target/label creation |
+| `CL110` | `error` | **PySpark Window frames:** `rowsBetween`/`rangeBetween` with positive end bounds or `Window.unboundedFollowing`, or `Window.orderBy()` sorting a time column descending |
 
 ## Validation Test Suite (40 Curated SQL + Python Cases)
 
@@ -120,7 +122,7 @@ df["val"] = df["val"].bfill()  # chronolint: ignore[CL101]
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/DanyalFayazi/chronolint
-    rev: v0.1.0
+    rev: v0.2.0
     hooks:
       - id: chronolint
 ```

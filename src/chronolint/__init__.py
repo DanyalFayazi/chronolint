@@ -6,7 +6,7 @@ from chronolint.python_analyzer import analyze_python
 from chronolint.scanner import ScanResult, scan_file, scan_paths
 from chronolint.sql_analyzer import analyze_sql
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "RULES",
