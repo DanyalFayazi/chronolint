@@ -5,9 +5,9 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Fast static analyzer for temporal and target data leakage in SQL (`dbt`, DuckDB, PostgreSQL, Snowflake, BigQuery, SparkSQL) and Python/PySpark ML pipelines.**
+**Fast static analyzer for temporal and target data leakage in SQL (`dbt`, DuckDB, PostgreSQL, Snowflake, BigQuery, SparkSQL) and Python (`pandas`, Polars, scikit-learn, PySpark) ML pipelines.**
 
-`chronolint` parses SQL ASTs (via `sqlglot`, including dbt Jinja templates and CTE lineage) and Python ASTs (pandas, scikit-learn, PySpark, and embedded SQL) in milliseconds—without executing your database or training code.
+`chronolint` parses SQL ASTs (via `sqlglot`, including dbt Jinja templates and CTE lineage) and Python ASTs (pandas, Polars, scikit-learn, PySpark, and embedded SQL) in milliseconds without executing your database or training code.
 
 ## Quickstart
 
@@ -45,7 +45,7 @@ chronolint check ./models --dialect spark
 # Track custom target/label columns for leakage
 chronolint check . --target-cols price_eur_mwh,is_fraud
 
-# List all 16 built-in rules
+# List all 18 built-in rules
 chronolint rules
 ```
 
@@ -72,29 +72,31 @@ for diag in result.diagnostics:
 | `CL005` | `error` | Configured target/label columns (including CTE aliases) used in derived features without a causal lag |
 | `CL006` | `error` | `LAG()` or `PRECEDING` frames under `ORDER BY <timestamp> DESC` (silently reads future rows) |
 
-### Python, PySpark & Cross-Language (`CL101`–`CL110`)
+### Python, Polars, PySpark & Cross-Language (`CL101`–`CL112`)
 
 | Rule | Severity | What it catches |
 | :--- | :---: | :--- |
-| `CL101` | `error` | Backward fill imputation: `.bfill()`, `.backfill()`, `.fillna(method="bfill" / "backfill")` |
-| `CL102` | `error` | Negative `.shift(-k)` in feature code (explicit target assignments like `y_target = ...` are allowed) |
+| `CL101` | `error` | Backward fill imputation: `.bfill()`, `.backfill()`, `.fillna(method="bfill" / "backfill")`, Polars `.backward_fill()`, `.fill_null(strategy="backward")` |
+| `CL102` | `error` | Negative `.shift(-k)` in pandas or Polars feature code (explicit target assignments and `.alias("target")` are allowed) |
 | `CL103` | `error` | Centered rolling windows `.rolling(..., center=True)` |
 | `CL104` | `error` | Preprocessor (`StandardScaler`, `SimpleImputer`, `TargetEncoder`, `PCA`, etc.) fitted before splitting |
-| `CL105` | `warning` | Full-DataFrame `.fillna(df.mean())` / `.median()` computed before splitting |
+| `CL105` | `warning` | Full-DataFrame `.fillna(df.mean())` / `.median()` or Polars `.fill_null(pl.col(...).mean())` computed before splitting |
 | `CL106` | `warning` | Random `KFold` / `StratifiedKFold`, shuffled `train_test_split`, or PySpark `.randomSplit()` on time series |
 | `CL107` | `error` | Target/label columns listed directly inside `FEATURE_COLUMNS` / `feature_cols` |
 | `CL108` | `error` | **Embedded SQL:** checks SQL inside `execute()`, `sql()`, `read_sql()`, and `query()` (auto-uses SparkSQL for `spark.sql()`) |
 | `CL109` | `error` | **PySpark lookahead:** `F.lead()` or negative-offset `F.lag()` outside explicit target `.withColumn()` |
 | `CL110` | `error` | **PySpark Window frames:** future `rowsBetween`/`rangeBetween` bounds, `unboundedFollowing`, or descending time `orderBy()` |
+| `CL111` | `error` | **Non-causal as-of joins:** pandas `merge_asof(..., direction="forward" / "nearest")` and Polars `.join_asof(..., strategy="forward" / "nearest")` |
+| `CL112` | `warning` | **Two-sided interpolation:** pandas/Polars `.interpolate()` (except `method="pad"` / `"ffill"`) and Polars `.interpolate_by()` |
 
 ## Validation Test Suite
 
-Validated across 40 curated SQL + Python cases (24 realistic leakage patterns and 16 clean causal baselines in `benchmarks/run_benchmark.py`), plus 30 unit tests covering SQL, dbt Jinja, pandas/scikit-learn, PySpark, and SparkSQL:
+Validated across 60 curated SQL, Python, PySpark, and Polars cases (36 realistic leakage patterns and 24 clean causal baselines in `benchmarks/run_benchmark.py`), plus 39 unit tests covering SQL, dbt Jinja, pandas/scikit-learn, Polars, PySpark, and SparkSQL:
 
 | Metric | Result |
 | :--- | :---: |
-| Curated Validation Suite | **40 / 40 passing** (24 leaky caught, 0 false positives on 16 clean baselines) |
-| Scan Speed | **~1.8 ms / file (~550 files/sec)** |
+| Curated Validation Suite | **60 / 60 passing** (36 leaky caught, 0 false positives on 24 clean baselines) |
+| Scan Speed | **~2.3 ms / file (~437 files/sec)** |
 
 ![Benchmark Results](docs/assets/benchmark_results.png)
 
@@ -131,7 +133,7 @@ chronolint check . --format sarif > chronolint.sarif
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/DanyalFayazi/chronolint
-    rev: v0.2.0
+    rev: v0.3.0
     hooks:
       - id: chronolint
 ```

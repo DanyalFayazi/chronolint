@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chronolint"
-version = "0.2.0"
-description = "Fast static analyzer for temporal and target data leakage across SQL (dbt, DuckDB, Postgres, Snowflake, SparkSQL) and Python/PySpark ML pipelines."
+version = "0.3.0"
+description = "Fast static analyzer for temporal and target data leakage across SQL (dbt, DuckDB, Postgres, Snowflake, SparkSQL) and Python (pandas, Polars, scikit-learn, PySpark) ML pipelines."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -19,6 +19,7 @@ keywords = [
     "time-series",
     "machine-learning",
     "dbt",
+    "polars",
     "pyspark",
     "spark",
     "mlops",
