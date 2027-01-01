@@ -88,14 +88,14 @@ RULES: dict[str, RuleSpec] = {
         title="Python backward fill imputation leaks future values",
         language="python",
         default_severity=Severity.ERROR,
-        description="Detects .bfill(), .backfill(), or .fillna(method='bfill'/'backfill') on time-ordered data.",
+        description="Detects .bfill(), .backfill(), .fillna(method='bfill'/'backfill'), or Polars .backward_fill() / .fill_null(strategy='backward') on time-ordered data.",
     ),
     "CL102": RuleSpec(
         rule_id="CL102",
         title="Python negative shift reads future rows",
         language="python",
         default_severity=Severity.ERROR,
-        description="Detects .shift(-k) with k > 0 inside feature engineering code.",
+        description="Detects .shift(-k) with k > 0 (pandas and Polars) inside feature engineering code.",
     ),
     "CL103": RuleSpec(
         rule_id="CL103",
@@ -116,7 +116,7 @@ RULES: dict[str, RuleSpec] = {
         title="Python global DataFrame statistic used before split",
         language="python",
         default_severity=Severity.WARNING,
-        description="Detects full-DataFrame .fillna(df.mean()) or global z-score normalization computed before splitting.",
+        description="Detects full-DataFrame .fillna(df.mean()) or Polars .fill_null(pl.col(...).mean()) computed before splitting.",
     ),
     "CL106": RuleSpec(
         rule_id="CL106",
@@ -152,5 +152,19 @@ RULES: dict[str, RuleSpec] = {
         language="python",
         default_severity=Severity.ERROR,
         description="Detects PySpark Window specs with positive rowsBetween/rangeBetween end bounds, unboundedFollowing, or descending time orderBy.",
+    ),
+    "CL111": RuleSpec(
+        rule_id="CL111",
+        title="Non-causal merge_asof or join_asof matches future rows",
+        language="python",
+        default_severity=Severity.ERROR,
+        description="Detects pandas merge_asof(direction='forward'|'nearest') and Polars join_asof(strategy='forward'|'nearest'), which match future timestamps.",
+    ),
+    "CL112": RuleSpec(
+        rule_id="CL112",
+        title="Two-sided interpolation leaks future observations",
+        language="python",
+        default_severity=Severity.WARNING,
+        description="Detects pandas/Polars .interpolate() (except method='pad'/'ffill') and Polars .interpolate_by(), which use future points to fill gaps.",
     ),
 }

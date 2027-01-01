@@ -50,6 +50,7 @@ TIME_CONTEXT_HINTS = (
     "timestamp",
     "datetime",
     "date_range",
+    "datetime_range",
     "time_series",
     "lag_",
     "rolling(",
@@ -61,6 +62,17 @@ TIME_CONTEXT_HINTS = (
     "withwatermark",
     "event_time",
     "event_dt",
+    "merge_asof",
+    "join_asof",
+    "group_by_dynamic",
+    "interpolate_by",
+)
+
+NON_DATAFRAME_INTERPOLATE_RECEIVERS = frozenset(
+    {"F", "functional", "nn", "torch", "scipy", "np", "numpy", "math"}
+)
+TENSOR_INTERPOLATE_KWARGS = frozenset(
+    {"size", "scale_factor", "mode", "align_corners", "recompute_scale_factor", "antialias"}
 )
 
 SQL_CALL_NAMES = frozenset({"execute", "sql", "read_sql", "read_sql_query", "query"})
@@ -300,6 +312,68 @@ def _is_spark_sql_call(node: ast.Call, has_pyspark: bool) -> bool:
     return has_pyspark
 
 
+def _is_target_name(name: str, target_columns: set[str]) -> bool:
+    low = name.lower()
+    return (
+        low in ({"y", "y_target", "target", "label"} | target_columns)
+        or "target" in low
+        or "label" in low
+    )
+
+
+def _is_polars_target_expr(
+    parent_map: dict[ast.AST, ast.AST],
+    node: ast.AST,
+    target_columns: set[str],
+) -> bool:
+    """Return True if a Polars shift expression is aliased or assigned as an explicit target/label."""
+    prev: ast.AST = node
+    curr = parent_map.get(node)
+    while curr is not None:
+        if isinstance(curr, ast.Call) and _get_call_name(curr) == "alias" and prev is curr.func:
+            alias_arg = (
+                curr.args[0]
+                if curr.args
+                else next((kw.value for kw in curr.keywords if kw.arg == "name"), None)
+            )
+            alias_name = _extract_string_constant(alias_arg) if alias_arg is not None else None
+            if alias_name and _is_target_name(alias_name, target_columns):
+                return True
+        elif isinstance(curr, ast.keyword) and curr.arg is not None:
+            kw_parent = parent_map.get(curr)
+            if isinstance(kw_parent, ast.Call) and _get_call_name(kw_parent) in {
+                "with_columns",
+                "select",
+            }:
+                return _is_target_name(curr.arg, target_columns)
+        elif isinstance(curr, ast.Call) and _get_call_name(curr) in {"with_columns", "select"}:
+            return False
+        elif isinstance(curr, (ast.stmt, ast.FunctionDef, ast.AsyncFunctionDef)):
+            break
+        prev = curr
+        curr = parent_map.get(curr)
+    return False
+
+
+def _is_non_dataframe_interpolate(node: ast.Call) -> bool:
+    """Filter out non-DataFrame interpolate calls such as PyTorch F.interpolate(x, size=...)."""
+    if not isinstance(node.func, ast.Attribute):
+        return True
+    recv = node.func.value
+    if isinstance(recv, ast.Name) and recv.id in NON_DATAFRAME_INTERPOLATE_RECEIVERS:
+        return True
+    if isinstance(recv, ast.Attribute) and recv.attr in NON_DATAFRAME_INTERPOLATE_RECEIVERS:
+        return True
+    if any(kw.arg in TENSOR_INTERPOLATE_KWARGS for kw in node.keywords):
+        return True
+    # pandas/Polars .interpolate() takes either 0 positional args or 1 string method name
+    if len(node.args) > 1:
+        return True
+    if len(node.args) == 1 and _extract_string_constant(node.args[0]) is None:
+        return True
+    return False
+
+
 def _extract_string_constant(node: ast.AST) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
@@ -429,15 +503,16 @@ def analyze_python(
         split_line = scope_split_line.get(scope)
         prep_vars = scope_prep_vars.get(scope, set()) | scope_prep_vars.get(tree, set())
 
-        # CL101: Backward fill (.bfill(), .backfill(), .fillna(method="bfill"/"backfill"))
-        if call_name in {"bfill", "backfill"}:
+        # CL101: Backward fill (.bfill(), .backfill(), .fillna(method="bfill"/"backfill"), Polars .backward_fill() / .fill_null(strategy="backward"))
+        if call_name in {"bfill", "backfill", "backward_fill"}:
+            ffill_hint = "`.forward_fill()`" if call_name == "backward_fill" else "`.ffill()`"
             _emit(
                 "CL101",
                 Severity.ERROR,
                 node.lineno,
                 node.col_offset,
                 f"Backward fill `.{call_name}()` propagates future observations into past timestamps.",
-                "Use `.ffill()` or fit an imputer strictly on training data after chronological splitting.",
+                f"Use {ffill_hint} or fit an imputer strictly on training data after chronological splitting.",
             )
         elif call_name == "fillna":
             for kw in node.keywords:
@@ -466,12 +541,46 @@ def analyze_python(
                         f"Global `.fillna(...{inner_stat}())` computed before train/test split leaks test statistics.",
                         "Fit SimpleImputer inside a scikit-learn Pipeline after splitting.",
                     )
+        elif call_name == "fill_null":
+            strategy_arg = next(
+                (kw.value for kw in node.keywords if kw.arg == "strategy"),
+                node.args[1] if len(node.args) >= 2 else None,
+            )
+            sval = _extract_string_constant(strategy_arg) if strategy_arg is not None else None
+            if sval and sval.lower() == "backward":
+                _emit(
+                    "CL101",
+                    Severity.ERROR,
+                    node.lineno,
+                    node.col_offset,
+                    "Polars `.fill_null(strategy='backward')` leaks future values backward in time.",
+                    "Replace with `.fill_null(strategy='forward')` (or `.forward_fill()`) or impute after splitting.",
+                )
+            # CL105: Polars global .fill_null(pl.col(...).mean() / .median()) before split
+            if node.args and isinstance(node.args[0], ast.Call):
+                inner_stat = _get_call_name(node.args[0])
+                if inner_stat in {"mean", "median"} and (
+                    split_line is not None and node.lineno < split_line
+                ):
+                    _emit(
+                        "CL105",
+                        Severity.WARNING,
+                        node.lineno,
+                        node.col_offset,
+                        f"Global `.fill_null(...{inner_stat}())` computed before train/test split leaks test statistics.",
+                        "Compute imputation statistics strictly on training data after chronological splitting.",
+                    )
 
-        # CL102: Negative shift (.shift(-k))
+        # CL102: Negative shift (.shift(-k) in pandas or Polars)
         if call_name == "shift":
-            shift_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "periods"), None)
+            shift_arg = (
+                node.args[0]
+                if node.args
+                else next((kw.value for kw in node.keywords if kw.arg in {"periods", "n"}), None)
+            )
             if shift_arg is not None and _is_negative_number(shift_arg):
                 # Allow explicit target-creation assignments like `y = df['price'].shift(-24)`
+                # or Polars `pl.col('price').shift(-24).alias('y_target')`
                 parent = parent_map.get(node)
                 is_target_assign = False
                 if isinstance(parent, ast.Assign):
@@ -482,7 +591,9 @@ def analyze_python(
                             sl = _extract_string_constant(t.slice)
                             if sl and (sl.lower() in cfg.target_columns or "target" in sl.lower() or "label" in sl.lower()):
                                 is_target_assign = True
-                if not is_target_assign:
+                if not is_target_assign and not _is_polars_target_expr(
+                    parent_map, node, cfg.target_columns
+                ):
                     _emit(
                         "CL102",
                         Severity.ERROR,
@@ -622,6 +733,60 @@ def analyze_python(
                         f"PySpark Window `.orderBy()` sorts `{desc_time_col}` descending, reversing causal `lag()`/preceding frames into the future.",
                         f"Sort chronologically ascending (`.orderBy('{desc_time_col}')`) with negative `rowsBetween` bounds.",
                     )
+
+        # CL111: Non-causal merge_asof (pandas) or join_asof (Polars)
+        if call_name == "merge_asof":
+            dir_arg = next((kw.value for kw in node.keywords if kw.arg == "direction"), None)
+            dval = _extract_string_constant(dir_arg) if dir_arg is not None else None
+            if dval and dval.lower() in {"forward", "nearest"}:
+                _emit(
+                    "CL111",
+                    Severity.ERROR,
+                    node.lineno,
+                    node.col_offset,
+                    f"`merge_asof(..., direction='{dval}')` matches future timestamps into past rows.",
+                    "Use `direction='backward'` (default) so each row only joins observations at or before its timestamp.",
+                )
+        elif call_name == "join_asof":
+            strat_arg = next((kw.value for kw in node.keywords if kw.arg == "strategy"), None)
+            sval = _extract_string_constant(strat_arg) if strat_arg is not None else None
+            if sval and sval.lower() in {"forward", "nearest"}:
+                _emit(
+                    "CL111",
+                    Severity.ERROR,
+                    node.lineno,
+                    node.col_offset,
+                    f"Polars `.join_asof(..., strategy='{sval}')` matches future timestamps into past rows.",
+                    "Use `strategy='backward'` (default) so each row only joins observations at or before its timestamp.",
+                )
+
+        # CL112: Two-sided .interpolate() (pandas/Polars) or Polars .interpolate_by()
+        if call_name == "interpolate" and not _is_non_dataframe_interpolate(node):
+            method_arg = (
+                node.args[0]
+                if node.args
+                else next((kw.value for kw in node.keywords if kw.arg == "method"), None)
+            )
+            mval = _extract_string_constant(method_arg) if method_arg is not None else None
+            if mval is None or mval.lower() not in {"pad", "ffill"}:
+                method_desc = f"method='{mval}'" if mval else "default linear method"
+                _emit(
+                    "CL112",
+                    Severity.WARNING,
+                    node.lineno,
+                    node.col_offset,
+                    f"Two-sided `.interpolate()` ({method_desc}) uses future observations to fill missing values.",
+                    "Use causal forward-fill (`.ffill()` / `.forward_fill()`) or fit an imputer strictly on training data.",
+                )
+        elif call_name == "interpolate_by" and isinstance(node.func, ast.Attribute):
+            _emit(
+                "CL112",
+                Severity.WARNING,
+                node.lineno,
+                node.col_offset,
+                "Polars `.interpolate_by()` performs two-sided interpolation across future timestamps.",
+                "Use `.forward_fill()` or causal point-in-time imputation instead.",
+            )
 
         # CL108: Cross-language embedded SQL check inside Python calls
         if call_name in SQL_CALL_NAMES and node.args:
