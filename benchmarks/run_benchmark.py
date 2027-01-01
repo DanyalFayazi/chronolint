@@ -1,4 +1,4 @@
-"""Empirical Precision/Recall/F1 & latency benchmark suite across 40 SQL + Python test cases."""
+"""Empirical Precision/Recall/F1 & latency benchmark suite across 60 SQL, Python, PySpark, and Polars cases."""
 
 from __future__ import annotations
 
@@ -76,6 +76,30 @@ BENCHMARK_CASES: list[BenchmarkCase] = [
     BenchmarkCase("py_c6", "python", "Python Clean", False, None, "pipe = Pipeline([('scaler', StandardScaler()), ('clf', Ridge())])\npipe.fit(X_tr, y_tr)"),
     BenchmarkCase("py_c7", "python", "Python Clean", False, None, "df['timestamp'] = pd.date_range('2025-01-01', periods=10)\ncv = TimeSeriesSplit(n_splits=5)"),
     BenchmarkCase("py_c8", "python", "Python Clean", False, None, "con.execute('SELECT ts, LAG(price, 24) OVER (ORDER BY ts) FROM p')"),
+    # --- PYSPARK & SPARKSQL LEAKY CASES (5) ---
+    BenchmarkCase("spark_01", "python", "PySpark / SparkSQL", True, "CL109", "from pyspark.sql import Window, functions as F\nw = Window.partitionBy('z').orderBy('ts')\ndf = df.withColumn('nxt', F.lead('price', 1).over(w))"),
+    BenchmarkCase("spark_02", "python", "PySpark / SparkSQL", True, "CL109", "from pyspark.sql import functions as F\ndf = df.withColumn('f', F.lag('load', -2).over(w))"),
+    BenchmarkCase("spark_03", "python", "PySpark / SparkSQL", True, "CL110", "from pyspark.sql.window import Window\nw = Window.partitionBy('id').orderBy('event_time').rowsBetween(-24, 1)"),
+    BenchmarkCase("spark_04", "python", "PySpark / SparkSQL", True, "CL110", "from pyspark.sql import functions as F\nfrom pyspark.sql.window import Window\nw = Window.partitionBy('id').orderBy(F.desc('timestamp'))"),
+    BenchmarkCase("spark_05", "python", "PySpark / SparkSQL", True, "CL108", "df = spark.sql('SELECT `ts`, LEAD(`price`, 1) OVER (ORDER BY `ts`) AS p FROM grid DISTRIBUTE BY `zone`')"),
+    # --- POLARS LEAKY CASES (3) ---
+    BenchmarkCase("polars_01", "python", "Polars Future Ops", True, "CL101", "import polars as pl\ndf = df.with_columns(pl.col('load').backward_fill())"),
+    BenchmarkCase("polars_02", "python", "Polars Future Ops", True, "CL101", "import polars as pl\ndf = df.with_columns(pl.col('price').fill_null(strategy='backward'))"),
+    BenchmarkCase("polars_03", "python", "Polars Future Ops", True, "CL102", "import polars as pl\ndf = df.with_columns(pl.col('price').shift(-24).alias('future_price'))"),
+    # --- ASOF & INTERPOLATE LEAKY CASES (4) ---
+    BenchmarkCase("asof_01", "python", "Asof & Interpolate", True, "CL111", "m = pd.merge_asof(trades, quotes, on='ts', direction='forward')"),
+    BenchmarkCase("asof_02", "python", "Asof & Interpolate", True, "CL111", "m = pl_trades.join_asof(pl_quotes, on='ts', strategy='nearest')"),
+    BenchmarkCase("interp_01", "python", "Asof & Interpolate", True, "CL112", "df['temp'] = df['temp'].interpolate(method='time')"),
+    BenchmarkCase("interp_02", "python", "Asof & Interpolate", True, "CL112", "df = df.with_columns(pl.col('solar').interpolate_by('timestamp'))"),
+    # --- PYSPARK, POLARS, ASOF & INTERPOLATE CLEAN CASES (8) ---
+    BenchmarkCase("spark_c1", "python", "Spark / Polars Clean", False, None, "from pyspark.sql import Window, functions as F\nw = Window.partitionBy('z').orderBy('ts').rowsBetween(-24, -1)\ndf = df.withColumn('lag24', F.lag('price', 24).over(w))"),
+    BenchmarkCase("spark_c2", "python", "Spark / Polars Clean", False, None, "from pyspark.sql import Window, functions as F\nw = Window.partitionBy('z').orderBy('ts')\ndf = df.withColumn('target', F.lead('price', 24).over(w))"),
+    BenchmarkCase("spark_c3", "python", "Spark / Polars Clean", False, None, "df = spark.sql('SELECT `ts`, LAG(`price`, 24) OVER (ORDER BY `ts`) AS l24 FROM grid')"),
+    BenchmarkCase("polars_c1", "python", "Spark / Polars Clean", False, None, "import polars as pl\ndf = df.with_columns(pl.col('load').forward_fill(), pl.col('price').fill_null(strategy='forward'))"),
+    BenchmarkCase("polars_c2", "python", "Spark / Polars Clean", False, None, "import polars as pl\ndf = df.with_columns(pl.col('price').shift(24).alias('lag_24'), pl.col('price').shift(-24).alias('y_target'))"),
+    BenchmarkCase("asof_c1", "python", "Spark / Polars Clean", False, None, "m = pd.merge_asof(trades, quotes, on='ts', direction='backward')"),
+    BenchmarkCase("asof_c2", "python", "Spark / Polars Clean", False, None, "m = pl_trades.join_asof(pl_quotes, on='ts', strategy='backward')"),
+    BenchmarkCase("interp_c1", "python", "Spark / Polars Clean", False, None, "import torch.nn.functional as F\nup = F.interpolate(feat_map, size=(224, 224), mode='bilinear')\ndf['x'] = df['x'].interpolate(method='ffill')"),
 ]
 
 
@@ -138,7 +162,7 @@ def run_benchmark() -> dict:
     # Render benchmark chart in docs/assets/
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     plt.style.use("seaborn-v0_8-whitegrid")
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.3), dpi=160)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 5.2), dpi=160)
 
     metric_names = ["Precision", "Recall", "F1 Score"]
     metric_vals = [summary["precision_pct"], summary["recall_pct"], summary["f1_pct"]]
@@ -148,7 +172,7 @@ def run_benchmark() -> dict:
     ax1.set_ylim(0, 114)
     ax1.set_ylabel("Score (%)")
     ax1.set_title(
-        f"Detection Accuracy (40-Case SQL + Python Suite)\nTP={tp} | TN={tn} | FP={fp} | FN={fn}",
+        f"Detection Accuracy ({len(BENCHMARK_CASES)}-Case Validation Suite)\nTP={tp} | TN={tn} | FP={fp} | FN={fn}",
         fontweight="bold",
         fontsize=10.5,
     )
